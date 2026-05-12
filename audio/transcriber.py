@@ -9,10 +9,20 @@ import re
 import struct
 import urllib.request
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
 from audio.platform import CURRENT_PLATFORM, Platform
+
+
+# MLX GPU streams are thread-local: a model loaded on one thread cannot be
+# used from another (raises "There is no Stream(gpu, N) in current thread").
+# Textual @work(thread=True) uses a thread pool, so model load and inference
+# would land on different threads. We pin all MLX work to a dedicated
+# single-thread executor that we own.
+def _new_mlx_executor(name: str) -> ThreadPoolExecutor:
+    return ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
 
 
 class _DeduplicatorMixin:
@@ -104,14 +114,19 @@ class Qwen3Transcriber(_DeduplicatorMixin):
         self._model = None
         self._loaded = False
         self._use_mlx = CURRENT_PLATFORM == Platform.MACOS
+        self._mlx_executor: ThreadPoolExecutor | None = (
+            _new_mlx_executor("qwen3-mlx") if self._use_mlx else None
+        )
         self._init_dedup()
 
     def load(self):
         """Pre-load the model (downloads on first run)."""
         if self._use_mlx:
             from mlx_qwen3_asr import load_model
-            model, _config = load_model(self.model_id)
-            self._model = model
+            def _do():
+                model, _config = load_model(self.model_id)
+                return model
+            self._model = self._mlx_executor.submit(_do).result()
         else:
             from qwen_asr import Qwen3ASRModel
             import torch
@@ -137,12 +152,14 @@ class Qwen3Transcriber(_DeduplicatorMixin):
 
         if self._use_mlx:
             from mlx_qwen3_asr import transcribe
-            result = transcribe(
-                audio,
-                model=self._model if self._model else self.model_id,
-                language=self._language,
-                verbose=False,
-            )
+            def _do():
+                return transcribe(
+                    audio,
+                    model=self._model if self._model else self.model_id,
+                    language=self._language,
+                    verbose=False,
+                )
+            result = self._mlx_executor.submit(_do).result()
             text = str(result.text).strip() if hasattr(result, 'text') else ""
         else:
             lang = _ISO_TO_LANG.get(self._language, self._language) if self._language else None
@@ -171,12 +188,15 @@ class WhisperTranscriber(_DeduplicatorMixin):
     def __init__(self, model: str = "mlx-community/whisper-small-mlx"):
         self.model = model
         self._loaded = False
+        self._mlx_executor = _new_mlx_executor("whisper-mlx")
         self._init_dedup()
 
     def load(self):
         import mlx_whisper
         silent = np.zeros(16000, dtype=np.float32)
-        mlx_whisper.transcribe(silent, path_or_hf_repo=self.model, verbose=False)
+        def _do():
+            mlx_whisper.transcribe(silent, path_or_hf_repo=self.model, verbose=False)
+        self._mlx_executor.submit(_do).result()
         self._loaded = True
 
     def transcribe(self, audio: np.ndarray, **kwargs) -> dict:
@@ -186,14 +206,16 @@ class WhisperTranscriber(_DeduplicatorMixin):
         if rms < 0.005:
             return {"text": "", "speaker": "", "speaker_id": 0}
 
-        result = mlx_whisper.transcribe(
-            audio,
-            path_or_hf_repo=self.model,
-            verbose=False,
-            condition_on_previous_text=False,
-            no_speech_threshold=0.5,
-            compression_ratio_threshold=2.0,
-        )
+        def _do():
+            return mlx_whisper.transcribe(
+                audio,
+                path_or_hf_repo=self.model,
+                verbose=False,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.5,
+                compression_ratio_threshold=2.0,
+            )
+        result = self._mlx_executor.submit(_do).result()
 
         text = result.get("text", "").strip()
         if _is_hallucination(text):
